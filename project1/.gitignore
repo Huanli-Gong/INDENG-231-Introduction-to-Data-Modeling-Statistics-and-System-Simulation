@@ -1,0 +1,12 @@
+# Python cache + this checkout’s venv name
+__pycache__/
+
+# `python main.py` writes here
+outputs/
+
+# report/: only track .tex and .pdf
+report/**
+!report/
+!report/**/
+!report/**/*.tex
+!report/**/*.pdf

@@ -1,0 +1,83 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{microtype}
+\usepackage{titling}
+\setlength{\droptitle}{-20pt}
+\renewcommand{\maketitlehookd}{\vspace{-2em}}
+\usepackage{hyperref}
+\usepackage{tcolorbox}
+\usepackage{parskip}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+
+\title{INDENG 231 Project 2: Using LLMs to Build a Personal Knowledge Base}
+\author{}
+\date{}
+
+\begin{document}
+\sloppy
+\emergencystretch=3em
+\maketitle
+
+\begin{abstract}
+This project builds an LLM-assisted personal knowledge base on the topic of machine learning. The system follows a collect--compile--ask workflow: it collects course materials, uses an LLM to turn them into a linked Markdown wiki, and answers questions by passing relevant wiki pages to the LLM as context. It also includes lightweight maintenance features, such as incremental recompilation and LLM-suggested missing concept pages, so the knowledge base can improve as new sources and questions are added.
+\end{abstract}
+
+\section{System Design}
+
+The system follows a simple collect--compile--ask workflow. \texttt{main.py} is the CLI entry point for either the full pipeline or one stage at a time.
+LLM calls can be served either by a local OpenAI-compatible model endpoint or by an external OpenAI model.
+
+\noindent
+{\small
+\begin{tabularx}{0.96\linewidth}{@{}ll>{\raggedright\arraybackslash}X@{}}
+\toprule
+Stage & File & Function design \\
+\midrule
+Collect & \texttt{ingest.py} & The collect stage collects heterogeneous sources, including notes, PDFs, and images, and converts each source into a text representation that the LLM can use later. It also records fingerprints for the inputs so repeated runs can avoid unnecessary work when the source material has not changed. \\
+Compile & \texttt{compiler.py} & The compile stage asks the LLM to summarize each source, extract important concepts, and synthesize concept-level articles from evidence across sources. The result is a linked Markdown wiki with source pages, concept pages, an index, and bidirectional links between related ideas. The compile process is incremental: unchanged inputs can reuse cached summaries and articles, which makes it practical to refine prompts or add new sources without rebuilding everything. \\
+Ask & \texttt{qa.py} & The ask stage retrieves relevant wiki pages for a user question and passes them to the LLM as context. Each answer is saved as Markdown together with the evidence pages used, so questions and answers become reusable artifacts rather than temporary chat output. \\
+Check & \texttt{health.py} & The check stage inspects the generated wiki for structural problems such as broken links or orphan pages. It also asks the LLM to suggest missing concept pages, which helps the knowledge base improve over time instead of remaining a one-shot summary of the original corpus. \\
+\bottomrule
+\end{tabularx}
+}
+\section{Topic}
+
+The selected topic is \emph{machine learning}. I used twenty-two lecture PDFs from the IEOR~242B syllabus as the initial corpus, covering statistical learning and optimization, neural-network training, convolutional networks, regularization and hyperparameter tuning, automatic differentiation, reinforcement learning, diffusion models, transformers, tokenization, GPTs, and LoRA fine-tuning. This topic is a good fit for a linked knowledge base because many ideas recur across lectures under slightly different names: for example, gradient descent appears in optimization and neural-network training, regularization connects statistical learning to deep learning practice, and attention links the language-modeling lectures to broader representation-learning themes.
+
+\section{Results}
+
+On this corpus the wiki grows to roughly one hundred concept pages and twenty-two source pages, plus an index that stitches sources and concepts together. Running \texttt{ask} writes each reply to Markdown under \texttt{outputs/}, together with the filenames of the wiki pages actually retrieved as context, which makes it easy to audit whether an answer stayed tied to the compiled articles rather than drifting into generic lecture tropes.
+
+The box below is copied from one saved run on the corpus-wide summary question \emph{``What are the main ideas across these machine learning lectures?''}; it illustrates how answers are numbered, cite concrete wiki filenames, and expand a single theme with bullets rather than flattening everything into one paragraph.
+
+\begin{tcolorbox}[colback=gray!10,colframe=black!45,boxrule=0.7pt,arc=2pt,left=4pt,right=4pt,top=4pt,bottom=4pt]
+\noindent The main ideas across the machine learning lectures, based on the provided wiki context, can be summarized as follows:
+
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \setlength{\parskip}{0pt}
+\item \textbf{Feature Learning (Representation Learning)}
+  \begin{itemize}
+    \setlength{\itemsep}{1pt}
+    \setlength{\parskip}{0pt}
+  \item A core principle of deep learning: models automatically extract meaningful representations from raw data (e.g., images, text) without manual feature engineering.
+  \item Hierarchical abstraction is key: early layers detect simple patterns (e.g., edges), while deeper layers capture complex structures (e.g., objects).
+  \item This capability reduces human intervention and improves performance on large-scale, high-dimensional data.
+  \item Highlighted in \emph{Lecture 1 Intro} and \emph{feature-learning.md}.
+  \end{itemize}
+\item[] \ldots
+\end{enumerate}
+\end{tcolorbox}
+
+Beyond the excerpt, the compile cache was what made experimentation practical: unchanged PDFs stayed on disk without being re-summarized, so prompt tweaks were cheap. The \texttt{suggest\_articles} step in \texttt{health.py} often proposed concept pages that keyword heuristics would miss, which nudged the wiki toward better coverage without hand-editing dozens of stubs. Images were rarely needed for these slides, yet the caption-sidecar path still mattered whenever the chat endpoint was text-only and vision was unavailable.
+
+\section{Future Work}
+
+The main improvement would be to replace the current lightweight retrieval with a more complete RAG pipeline. First, \texttt{qa.py} currently uses pure term overlap, so paraphrased or abstract questions can miss the right concept pages; embedding-based retrieval over source pages, concept pages, and saved Q\&A outputs would make the first-stage search more semantic. Second, a reranker could score the top retrieved pages before they are passed to the LLM, which would help when several lectures mention the same concept but only a few contain the evidence needed for a specific question. Third, the system could become more multimodal: images are already preserved and linked structurally, but a stronger version would index image captions, slide figures, and vision-model descriptions together with the text so that visual material can participate directly in retrieval and answer generation.
+
+\end{document}

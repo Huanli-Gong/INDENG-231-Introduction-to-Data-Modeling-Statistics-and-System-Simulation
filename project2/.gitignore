@@ -1,0 +1,12 @@
+__pycache__/
+
+cache/
+wiki/
+outputs/
+logs/
+
+report/**
+!report/
+!report/**/
+!report/**/*.tex
+!report/**/*.pdf

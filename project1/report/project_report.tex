@@ -1,0 +1,397 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{hyperref}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{parskip}
+
+\graphicspath{{../outputs/figures/}}
+
+\title{INDENG 231 Project 1: Building a Daily-Close Backtesting Simulation System}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This project implements a reusable daily-close backtesting simulation system for Nasdaq-100 constituent stocks. The system loads five years of OHLCV data, generates target portfolio weights from strategy classes, enforces long-only and no-leverage constraints, simulates daily close-to-close portfolio accounting, and exports standardized tables, figures, time series, and metadata. The project evaluates five single-stock strategies on AAPL, compares equal-weight and inverse-volatility portfolio construction methods over the full Nasdaq-100 stock pool, and tests two new strategies against two benchmark strategies. On the common-start benchmark evaluation window, the two new strategies achieve Sharpe ratios of 1.640 and 1.554, both above Benchmark 1 at 0.747 and Benchmark 2 at 1.081.
+\end{abstract}
+
+\section{Introduction}
+
+The goal of this project is to build, from scratch, a backtesting simulation system for daily close trading strategies. A strategy observes historical daily data up to and including day $t$, outputs a target allocation vector across the tradable stocks, and executes the resulting trades at the closing prices of day $t$. The portfolio then earns returns from close $t$ to close $t+1$.
+
+The implementation can be reproduced by running:
+
+\begin{verbatim}
+python main.py
+\end{verbatim}
+
+The script loads the dataset, runs all strategies required by the project, computes performance metrics, saves time series, generates figures, writes metadata, and asserts that the two new strategies beat both benchmarks by Sharpe ratio. \texttt{main.py} accepts optional flags (\texttt{--ticker}, \texttt{--cost-bps}, \texttt{--risk-free-rate}, \texttt{--initial-cash}, \texttt{--data-csv}, \texttt{--output-dir}, \texttt{--skip-figures}) for overriding defaults.
+
+\section{Data}
+
+The dataset contains five years of daily data for Nasdaq-100 constituents. The backtester uses the following fields:
+
+\begin{itemize}
+  \item \texttt{ticker}
+  \item \texttt{date}
+  \item \texttt{open}, \texttt{high}, \texttt{low}, \texttt{close}
+  \item \texttt{volume}
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Dataset summary}
+\begin{tabular}{lr}
+\toprule
+Item & Value \\
+\midrule
+Number of rows & 124,330 \\
+Number of tickers & 101 \\
+Number of trading days & 1,255 \\
+Start date & 2021-04-13 \\
+End date & 2026-04-10 \\
+Full-history tickers & 93 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The universe is based on Nasdaq-100 constituents as of the data collection date, so the experiment may contain survivorship bias. The implementation uses closing prices for both signal generation and execution, as required by the daily-close trading setting.
+
+\section{System Design}
+
+The backtesting system is designed around a daily close trading workflow: strategies observe historical data available through the current close, produce target weights, and pass those weights to a shared simulator that handles execution, accounting, constraints, and output generation.
+
+\subsection{Trading Assumptions}
+
+The system enforces the following assumptions:
+
+\begin{itemize}
+  \item All decisions use daily data available through the close of the current day.
+  \item All trades execute at the same day's closing price.
+  \item No short selling is allowed: $w_{i,t} \geq 0$.
+  \item No leverage is allowed: $\sum_i w_{i,t} \leq 1$.
+  \item Any unallocated weight is held as cash.
+  \item Transaction costs are set to 0 basis points in the main experiments.
+  \item The risk-free rate is set to 0.
+\end{itemize}
+
+The backtest engine (\texttt{simulator.py}) acts as the final constraint checkpoint. It clips negative weights to zero, rescales rows whose total stock exposure exceeds 1, and treats the remainder as cash. This guarantees that every strategy is simulated under the same long-only, no-leverage rule.
+
+\subsection{Architecture and Data Flow}
+
+The codebase is organized as a flat set of ten Python modules at the \texttt{code/} root so that data loading, strategy logic, weight construction, execution simulation, metrics, plotting, and orchestration are not mixed together. Table~\ref{tab:modules} summarizes the modules.
+
+\begin{table}[H]
+\centering
+\caption{Main code modules}
+\label{tab:modules}
+\begin{tabular}{ll}
+\toprule
+File & Role \\
+\midrule
+\texttt{main.py} & CLI entry point; parses arguments and calls \texttt{run\_backtest()} \\
+\texttt{backtest.py} & Orchestrates all experiments and writes outputs \\
+\texttt{config.py} & \texttt{Config} dataclass, parameter dataclasses, default paths \\
+\texttt{data.py} & Loads CSV data and builds aligned wide price panels \\
+\texttt{signals.py} & Signal math (SMA, returns, RSI, breadth, $z$-score) and weight helpers \\
+\texttt{simulator.py} & \texttt{Backtester} with daily close-to-close accounting and the \texttt{Strategy} protocol \\
+\texttt{metrics.py} & Cumulative return, Sharpe, drawdown, win-rate, exposure, turnover \\
+\texttt{utils.py} & JSON / CSV writers \\
+\texttt{plots.py} & NAV, drawdown, and Sharpe-ratio figures (Matplotlib Agg backend) \\
+\texttt{strategies.py} & All ten allocation strategies, grouped by experiment \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The modules interact through a simple pipeline. \texttt{data.py} loads and aligns the price panel; \texttt{strategies.py} and \texttt{signals.py} transform historical prices into target weights; \texttt{simulator.py} converts target weights into daily portfolio accounting; \texttt{metrics.py} evaluates the resulting NAV series; and \texttt{plots.py}/\texttt{utils.py} export figures, tables, and logs. \texttt{backtest.py} coordinates this workflow, while \texttt{main.py} provides the runnable entry point.
+
+\subsection{Strategy Interface}
+
+Each strategy implements a common \texttt{Strategy} protocol (a \texttt{build(data, config)} method returning a \texttt{StrategyOutput}) and produces a standardized target-weight matrix:
+
+\[
+W =
+\begin{bmatrix}
+w_{1,1} & w_{1,2} & \cdots & w_{1,N} \\
+w_{2,1} & w_{2,2} & \cdots & w_{2,N} \\
+\vdots & \vdots & \ddots & \vdots \\
+w_{T,1} & w_{T,2} & \cdots & w_{T,N}
+\end{bmatrix},
+\]
+
+where rows are trading days and columns are tickers. This design makes the system extensible: to add a new strategy, one only implements a new class in \texttt{strategies.py} that produces a target-weight matrix; the backtest engine, metrics, and plotting code do not need to change.
+
+\subsection{Backtesting Mechanics}
+
+At each date $t$, the engine:
+
+\begin{enumerate}
+  \item values existing shares using the current close, or the most recent filled close if a price is missing;
+  \item computes current portfolio value, stock weights, and cash weight;
+  \item reads and cleans the target weights for date $t$;
+  \item keeps current weights for stocks that cannot be traded because their close is missing;
+  \item computes turnover using the full vector of stock weights plus cash;
+  \item converts target weights into desired shares at the close;
+  \item updates cash and records NAV, return, drawdown, turnover, exposure, and cash weight.
+\end{enumerate}
+
+The turnover formula uses the full stock-plus-cash weight vector:
+
+\[
+\text{Turnover}_t =
+\frac{1}{2}
+\left\|
+\begin{bmatrix}
+w^{\text{target}}_t \\
+c^{\text{target}}_t
+\end{bmatrix}
+-
+\begin{bmatrix}
+w^{\text{current}}_t \\
+c^{\text{current}}_t
+\end{bmatrix}
+\right\|_1 .
+\]
+
+The factor $1/2$ avoids double-counting buys and sells.
+
+\section{Evaluation Methodology}
+
+The project uses common backtesting metrics computed from simulated NAV:
+
+\begin{itemize}
+  \item cumulative return;
+  \item annualized return;
+  \item annualized volatility;
+  \item Sharpe ratio;
+  \item maximum drawdown;
+  \item daily win rate;
+  \item active-day win rate;
+  \item average exposure;
+  \item average turnover.
+\end{itemize}
+
+For a fair comparison within each experiment group, all strategies in that group are evaluated from a common start date equal to the latest valid start among those strategies. Cumulative return and annualized return measure total and yearly growth; annualized volatility measures risk; the Sharpe ratio compares excess return to volatility and is the main ranking metric in the benchmark comparison; maximum drawdown captures the worst peak-to-trough loss; win rates describe the fraction of profitable days; average exposure and turnover help explain whether a strategy's performance comes from being heavily invested or from frequent rebalancing. The result tables, NAV curves, drawdown curves, and Sharpe-ratio figures should therefore be read together rather than as a single metric.
+
+The experiments proceed from a single-stock setting, to portfolio construction, and finally to benchmark comparison. The following sections give the strategy definitions, metrics, figures, and interpretation for each experiment.
+
+\section{Single-Stock Strategy Evaluation}
+
+The selected single stock is AAPL. Five strategies are tested on AAPL:
+
+\begin{enumerate}
+  \item \textbf{Momentum}: hold AAPL if its 20-day trailing return is positive.
+  \item \textbf{Mean Reversion}: buy after a sharp 5-day drop.
+  \item \textbf{MA Crossover}: hold if SMA(20) is above SMA(50).
+  \item \textbf{Bollinger Reversion}: enter below the lower Bollinger band and exit at the moving average.
+  \item \textbf{RSI Timing}: enter if RSI(14) is at most 35 and exit if RSI(14) is at least 55.
+\end{enumerate}
+
+All five strategies are evaluated from the common start date 2021-06-22. Table~\ref{tab:single} reports the main metrics.
+
+\begin{table}[H]
+\centering
+\caption{Single-stock AAPL results}
+\label{tab:single}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrrr}
+\toprule
+Strategy & Cum. Ret. & Ann. Ret. & Ann. Vol. & Sharpe & Max DD & Active Win & Avg. Exposure \\
+\midrule
+Momentum & 64.34\% & 10.95\% & 17.83\% & 0.671 & -19.75\% & 50.56\% & 59.45\% \\
+Mean Reversion & 47.55\% & 8.48\% & 16.84\% & 0.566 & -24.85\% & 44.15\% & 21.97\% \\
+MA Crossover & 28.21\% & 5.33\% & 18.02\% & 0.378 & -29.00\% & 50.72\% & 57.38\% \\
+Bollinger Reversion & 44.12\% & 7.94\% & 16.43\% & 0.546 & -17.47\% & 45.34\% & 20.48\% \\
+RSI Timing & 60.57\% & 10.41\% & 18.34\% & 0.630 & -19.64\% & 48.11\% & 32.92\% \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+Momentum is the strongest strategy on AAPL, with the highest Sharpe ratio (0.671) and the largest cumulative return (64.34\%). RSI Timing is a close second (Sharpe 0.630). Mean Reversion and Bollinger Reversion are similar in mid-pack performance, both with smaller drawdowns due to lower average exposure. MA Crossover is the weakest of the five, mainly because its delayed entry and exit increase whipsaw drag in this sample. The active-day win rates show that the higher-Sharpe strategies do not simply win more often; they also manage exposure and drawdowns more effectively. All five strategies are profitable on AAPL over this window.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{single_stock_nav_comparison.pdf}
+\caption{Single-stock NAV comparison for AAPL.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{single_stock_drawdown.pdf}
+\caption{Single-stock drawdown comparison for AAPL.}
+\end{figure}
+
+\section{Portfolio Backtesting}
+
+The portfolio experiment uses the full Nasdaq-100 stock pool to form a selected set $S_t$ each day. The signal first computes 60-day trailing return and SMA(50). A stock is eligible if its trailing return is positive and its close is above SMA(50). Among eligible names, the top 10 by 60-day trailing return are selected.
+
+Two construction methods are compared on the same selected set $S_t$:
+
+\begin{enumerate}
+  \item \textbf{Equal weight}: each selected stock receives weight $1/|S_t|$.
+  \item \textbf{Inverse-volatility weight}: selected stocks are weighted proportional to $1/\hat{\sigma}_{i,t}$, where $\hat{\sigma}_{i,t}$ is the 20-day rolling volatility estimate.
+\end{enumerate}
+
+The equal-weight formula is:
+
+\[
+w_{i,t} =
+\begin{cases}
+1/|S_t|, & i \in S_t, \\
+0, & i \notin S_t.
+\end{cases}
+\]
+
+The inverse-volatility formula is:
+
+\[
+\tilde{w}_{i,t} = \frac{1}{\hat{\sigma}_{i,t}},
+\qquad
+w_{i,t} =
+\frac{\tilde{w}_{i,t}}{\sum_{j \in S_t} |\tilde{w}_{j,t}|}.
+\]
+
+Table~\ref{tab:portfolio} reports the common-start comparison from 2021-07-08.
+
+\begin{table}[H]
+\centering
+\caption{Portfolio construction results}
+\label{tab:portfolio}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrrr}
+\toprule
+Strategy & Cum. Ret. & Ann. Ret. & Ann. Vol. & Sharpe & Max DD & Active Win & Avg. Turnover \\
+\midrule
+Portfolio Momentum (Equal Weight) & 202.78\% & 26.34\% & 28.40\% & 0.966 & -44.99\% & 55.03\% & 14.82\% \\
+Portfolio Momentum (Inverse Vol) & 142.52\% & 20.56\% & 25.95\% & 0.851 & -42.45\% & 53.94\% & 19.00\% \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+Both portfolio construction methods are profitable. Equal weighting achieves the stronger Sharpe ratio, cumulative return, and active-day win rate, while inverse-volatility weighting slightly reduces volatility and maximum drawdown. In this sample, the lower volatility of inverse-volatility weighting does not fully compensate for its lower return.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{portfolio_construction_nav.pdf}
+\caption{Portfolio construction NAV comparison.}
+\end{figure}
+
+\section{Benchmark and New Strategy Comparison}
+
+The final experiment compares two benchmark strategies with two newly designed strategies. The performance metric for this comparison is Sharpe ratio.
+
+\subsection{Benchmark Strategies}
+
+\textbf{Benchmark 1} is the SMA crossover benchmark. For each stock, the strategy computes SMA(20) and SMA(50), selects stocks where SMA(20) is above SMA(50), and allocates equally across selected stocks. If no stock is selected, the strategy holds cash.
+
+\textbf{Benchmark 2} is the top-$K$ momentum benchmark. For each stock, the strategy computes 30-day trailing return, ranks all stocks by this return, selects the top 10 names, and allocates equally across them.
+
+\subsection{New Strategies}
+
+\textbf{New Strategy 1} is a volatility-scaled regime momentum strategy. It selects stocks with positive 90-day momentum that are above SMA(65), ranks by 90-day momentum, keeps the top 8, and weights them by inverse 24-day volatility. It trades only when market breadth is above 0.55, where breadth is measured by the fraction of eligible stocks above SMA(200).
+
+\textbf{New Strategy 2} combines medium-term momentum with a short-term pullback signal. It computes:
+
+\[
+\text{Score}_{i,t}
+= z(\text{90-day return}_{i,t})
+- 0.40 \cdot z(\text{5-day return}_{i,t}).
+\]
+
+The strategy prefers stocks with strong medium-term momentum but avoids names that are overly extended in the short term. It requires the close to be above SMA(80), uses a market-breadth threshold of 0.50, selects the top 8 by blended score, and weights selected stocks by inverse 24-day volatility.
+
+\subsection{Benchmark Comparison}
+
+All four strategies are evaluated from the common start date 2022-02-23. Table~\ref{tab:d5} shows that both new strategies beat both benchmarks by Sharpe ratio.
+
+\begin{table}[H]
+\centering
+\caption{Benchmark comparison common-start results}
+\label{tab:d5}
+\resizebox{\textwidth}{!}{
+\begin{tabular}{lrrrrrr}
+\toprule
+Strategy & Cum. Ret. & Ann. Ret. & Ann. Vol. & Sharpe & Max DD & Avg. Exposure \\
+\midrule
+Benchmark 1 & 69.42\% & 13.70\% & 19.84\% & 0.747 & -32.29\% & 100.00\% \\
+Benchmark 2 & 203.78\% & 31.07\% & 28.93\% & 1.081 & -32.99\% & 100.00\% \\
+New Strategy 1 & 366.11\% & 45.47\% & 24.72\% & 1.640 & -21.41\% & 67.57\% \\
+New Strategy 2 & 342.31\% & 43.62\% & 25.39\% & 1.554 & -24.42\% & 73.65\% \\
+\bottomrule
+\end{tabular}
+}
+\end{table}
+
+The highest benchmark Sharpe ratio is Benchmark 2 at 1.081. New Strategy 1 achieves a Sharpe ratio of 1.640, and New Strategy 2 achieves a Sharpe ratio of 1.554. Therefore, both new strategies satisfy the benchmark-beating condition:
+
+\[
+\text{Sharpe(New Strategy 1)} > \max(\text{Sharpe(Benchmark 1)}, \text{Sharpe(Benchmark 2)}),
+\]
+\[
+\text{Sharpe(New Strategy 2)} > \max(\text{Sharpe(Benchmark 1)}, \text{Sharpe(Benchmark 2)}).
+\]
+
+The new strategies also have lower maximum drawdowns than both benchmarks. This is largely because their breadth filters allow them to hold cash in weaker market regimes, reducing exposure when market conditions are unfavorable.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{d5_nav_comparison.pdf}
+\caption{Benchmark and new strategy NAV comparison.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{d5_drawdown.pdf}
+\caption{Benchmark and new strategy drawdown comparison.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{d5_sharpe_bars.pdf}
+\caption{Benchmark and new strategy Sharpe ratio comparison.}
+\end{figure}
+
+\section{Reproducibility and Outputs}
+
+The main script writes all outputs needed to reproduce and interpret the results:
+
+\begin{itemize}
+  \item tables in \texttt{outputs/tables/};
+  \item NAV, return, drawdown, and exposure time series in \texttt{outputs/timeseries/};
+  \item figures in \texttt{outputs/figures/};
+  \item a metadata log in \texttt{outputs/results\_metadata.json}.
+\end{itemize}
+
+The most important output files are:
+
+\begin{itemize}
+  \item \texttt{outputs/tables/single\_stock\_metrics.csv};
+  \item \texttt{outputs/tables/portfolio\_construction\_metrics.csv};
+  \item \texttt{outputs/tables/d5\_common\_start\_metrics.csv};
+  \item \texttt{outputs/figures/single\_stock\_nav\_comparison.pdf};
+  \item \texttt{outputs/figures/portfolio\_construction\_nav.pdf};
+  \item \texttt{outputs/figures/d5\_nav\_comparison.pdf};
+  \item \texttt{outputs/figures/d5\_drawdown.pdf};
+  \item \texttt{outputs/figures/d5\_sharpe\_bars.pdf}.
+\end{itemize}
+
+\section{Limitations}
+
+Several simplifying assumptions should be considered when interpreting the results. First, the stock universe is based on Nasdaq-100 constituents as of the dataset date, which can introduce survivorship bias. Second, the sample covers only about five years, so results may be sensitive to the specific market regimes in this period. Third, the main experiments assume zero transaction costs, no slippage, and no market impact. Fourth, the risk-free rate is set to zero, so the Sharpe ratios should be interpreted under that assumption. Finally, the daily-close execution model is idealized: it assumes that the strategy can observe the closing price and trade at that same close, which is allowed by the project specification but is still a simplified market-on-close assumption.
+
+\section{Conclusion}
+
+This project builds a complete daily-close backtesting simulation system for Nasdaq-100 stocks. The system is runnable from a single entry point, extensible through a common strategy interface, and produces standardized metrics, time series, figures, and metadata. The single-stock experiment shows that the AAPL momentum strategy has the best Sharpe ratio (0.671) among the five tested single-stock strategies, with RSI Timing a close second. The portfolio experiment compares equal weighting and inverse-volatility weighting across a momentum-selected stock set, with equal weighting performing better in this sample. In the benchmark comparison, both new strategies beat both benchmark strategies by Sharpe ratio on the common-start evaluation window.
+
+\end{document}
